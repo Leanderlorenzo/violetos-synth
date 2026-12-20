@@ -1,7 +1,0 @@
-[package]
-name = "synth"
-version = "1.0.0"
-edition = "2021"
-
-[dependencies]
-violet = { workspace = true }

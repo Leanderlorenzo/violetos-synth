@@ -1,0 +1,4 @@
+Violet Synth
+Three.js and Inter notices are included in this file's accompanying licenses.
+key_1.wav is a mono excerpt of “typewriter.wav” by BMacZero, CC0,
+via https://github.com/Appletrumpet/Typewriter/tree/main/public/sfx
