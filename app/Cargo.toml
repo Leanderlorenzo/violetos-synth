@@ -1,0 +1,28 @@
+[package]
+name = "synth"
+version = "3.0.1"
+edition = "2021"
+description = "Synth for VioletOS, running on the phone itself"
+
+[lib]
+name = "synth"
+path = "src/lib.rs"
+
+[[bin]]
+name = "synth"
+path = "src/main.rs"
+
+[dependencies]
+# A copy from github.com/xlab/VioletOS at c42908f0.
+violet = { path = "vendor/VioletOS/apps/lib/violet", default-features = false }
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace]
+exclude = ["vendor"]

@@ -1,0 +1,764 @@
+//! HTTPS requests with rustls and the Mozilla roots (webpki-roots): `get`,
+//! and `post`/`request` with a body (a full-stack app's backend on Chariot).
+//! Connections are kept alive per host and reopened when they fail.
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// The largest response body read into memory by default.
+const MAX_BODY: usize = 32 << 20;
+const MAX_HEADERS: usize = 128;
+const MAX_HEADER_LINE: usize = 16 << 10;
+const MAX_HEADER_BYTES: usize = 64 << 10;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(c)
+        })
+        .clone()
+}
+
+const MAX_POOL_TOTAL: usize = 6;
+const MAX_POOL_PER_HOST: usize = 3;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+
+struct PooledTls {
+    host: String,
+    conn: BufReader<Tls>,
+    stored_at: Instant,
+}
+
+fn pool() -> &'static Mutex<Vec<PooledTls>> {
+    static POOL: OnceLock<Mutex<Vec<PooledTls>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_pooled(host: &str) -> Option<BufReader<Tls>> {
+    let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    p.retain(|e| now.duration_since(e.stored_at) < POOL_IDLE_TTL);
+    let idx = p.iter().rposition(|e| e.host == host)?;
+    Some(p.remove(idx).conn)
+}
+
+fn put_pooled(host: String, conn: BufReader<Tls>) {
+    let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    p.retain(|e| now.duration_since(e.stored_at) < POOL_IDLE_TTL);
+    let host_count = p.iter().filter(|e| e.host == host).count();
+    if host_count >= MAX_POOL_PER_HOST {
+        if let Some(idx) = p.iter().position(|e| e.host == host) {
+            p.remove(idx);
+        }
+    }
+    while p.len() >= MAX_POOL_TOTAL {
+        p.remove(0);
+    }
+    p.push(PooledTls { host, conn, stored_at: now });
+}
+
+fn split_authority(authority: &str) -> io::Result<(&str, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad ipv6 authority"))?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?
+        } else if after.is_empty() {
+            443
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad authority"));
+        };
+        return Ok((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Ok((
+            h,
+            p.parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?,
+        )),
+        None => Ok((authority, 443)),
+    }
+}
+
+fn connect(authority: &str) -> io::Result<BufReader<Tls>> {
+    let (host, port) = split_authority(authority)?;
+    let mut addrs = (host, port).to_socket_addrs()?;
+    let mut last_err = None;
+    let mut sock = None;
+    for addr in addrs.by_ref() {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let sock = match sock {
+        Some(s) => s,
+        None => return Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses"))),
+    };
+    // Not every system call is supported; a missing timeout is not fatal.
+    let _ = sock.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = sock.set_nodelay(true);
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let conn = rustls::ClientConnection::new(config(), name).map_err(io::Error::other)?;
+    Ok(BufReader::with_capacity(32 << 10, rustls::StreamOwned::new(conn, sock)))
+}
+
+fn split(url: &str) -> io::Result<(&str, &str)> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "https only"))?;
+    Ok(match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    })
+}
+
+fn has_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+/// GET a URL with extra headers. The whole body is read.
+pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<Response> {
+    request("GET", url, headers, &[])
+}
+
+/// Stream an HTTPS GET response body directly (for large payloads like signed OTA bundles).
+/// Returns `(status, content_length, reader)`.
+pub fn get_stream(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    let (status, content_length, _location, reader) = open_stream_once(url, headers)?;
+    Ok((status, content_length, reader))
+}
+
+/// Stream an HTTPS GET response body while following HTTPS redirects and decoding
+/// `Transfer-Encoding: chunked` or `Content-Length` framing.
+pub fn get_stream_follow(
+    url: &str,
+    initial_headers: &[(&str, &str)],
+    redirect_headers: &[(&str, &str)],
+    max_redirects: usize,
+) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    let mut cur = url.to_string();
+    for hop in 0..=max_redirects {
+        let headers = if hop == 0 { initial_headers } else { redirect_headers };
+        let (status, content_length, location, reader) = open_stream_once(&cur, headers)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = location {
+                if hop == max_redirects {
+                    return Err(io::Error::other("too many HTTP redirects"));
+                }
+                if loc.starts_with("https://") {
+                    cur = loc;
+                    continue;
+                }
+                if loc.starts_with('/') && !loc.starts_with("//") {
+                    let (host, _) = split(&cur)?;
+                    cur = format!("https://{host}{loc}");
+                    continue;
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe HTTP redirect"));
+            }
+        }
+        return Ok((status, content_length, reader));
+    }
+    Err(io::Error::other("too many HTTP redirects"))
+}
+
+fn open_stream_once(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
+    if has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
+    }
+    let (host, path) = split(url)?;
+    let mut conn = connect(host)?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    conn.get_mut().write_all(req.as_bytes())?;
+    conn.get_mut().flush()?;
+
+    let mut line = String::new();
+    if read_line_bounded(&mut conn, &mut line, MAX_HEADER_LINE)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
+    }
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::other(format!("bad status line {line:?}")))?;
+    let mut content_length: Option<u64> = None;
+    let mut location: Option<String> = None;
+    let mut chunked = false;
+    let mut total_header_bytes = line.len();
+    loop {
+        let read = read_line_bounded(&mut conn, &mut line, MAX_HEADER_LINE)?;
+        if read == 0 {
+            break;
+        }
+        total_header_bytes += read;
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "response headers too large"));
+        }
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().ok();
+            } else if key.eq_ignore_ascii_case("location") {
+                location = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+    let reader: Box<dyn Read + Send> = if chunked {
+        Box::new(ChunkedReader { inner: conn, remaining: 0, done: false })
+    } else if let Some(len) = content_length {
+        Box::new(conn.take(len))
+    } else {
+        Box::new(conn)
+    };
+    Ok((status, content_length, location, reader))
+}
+
+struct ChunkedReader<R: BufRead> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.done || out.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut line = String::new();
+            if read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_LINE)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk header"));
+            }
+            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16).map_err(io::Error::other)?;
+            if size == 0 {
+                for _ in 0..MAX_HEADERS {
+                    if read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_LINE)? == 0 || line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = size;
+        }
+        let want = out.len().min(self.remaining);
+        let n = self.inner.read(&mut out[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk body"));
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            let mut crlf = String::new();
+            read_line_bounded(&mut self.inner, &mut crlf, 128)?;
+        }
+        Ok(n)
+    }
+}
+
+/// POST a body (e.g. JSON with `("Content-Type", "application/json")`).
+pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
+    request("POST", url, headers, body)
+}
+
+/// Any method with an optional body. The whole response body is read.
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
+    request_with_limit(method, url, headers, body, MAX_BODY)
+}
+
+/// Any method with an optional body and a caller-specified response body byte limit
+/// (enforced on both compressed transfer and gzip-decompressed output).
+pub fn request_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
+    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"))
+}
+
+/// Same as `request_with_limit`, allowing keep-alive socket reuse & one retry for
+/// idempotent POST RPCs (e.g. VioletGlass `/v1/scroll-frame` over HTTPS Tailscale Funnel).
+pub fn request_idempotent_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
+    request_inner(method, url, headers, body, max_body, true)
+}
+
+fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool) -> io::Result<Response> {
+    if has_ctrl(method) || has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
+    }
+    if let Ok(fixture) = std::env::var("VIOLET_FAKE_HTTP") {
+        if fixture == "ERR" {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "offline"));
+        }
+        let bytes = fixture.into_bytes();
+        if bytes.len() > max_body {
+            return Err(io::Error::other("response is too large"));
+        }
+        return Ok(Response { status: 200, headers: Vec::new(), body: bytes });
+    }
+    let (host, path) = split(url)?;
+    // A kept connection may have been closed by the server: retry once fresh.
+    for attempt in 0..2 {
+        let kept = if attempt == 0 && allow_pool_reuse {
+            take_pooled(host)
+        } else {
+            None
+        };
+        let fresh = kept.is_none();
+        let mut conn = match kept {
+            Some(c) => c,
+            None => connect(host)?,
+        };
+        match exchange(&mut conn, method, host, path, headers, body, max_body) {
+            Ok((response, reusable)) => {
+                if reusable {
+                    put_pooled(host.to_string(), conn);
+                }
+                return Ok(response);
+            }
+            Err(e) if fresh => return Err(e),
+            Err(_) => continue,
+        }
+    }
+    Err(io::Error::other("unreachable"))
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, out: &mut String, limit: usize) -> io::Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len() + take > limit {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "header line too long"));
+            }
+            raw.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = buf.len();
+        if raw.len() + take > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "header line too long"));
+        }
+        raw.extend_from_slice(buf);
+        reader.consume(take);
+    }
+    let n = raw.len();
+    *out = String::from_utf8_lossy(&raw).into_owned();
+    Ok(n)
+}
+
+fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<(Response, bool)> {
+    let req = request_head(method, host, path, headers, body.len());
+    // One write: the runtime's writev on a full send ring is the slow path.
+    let mut out = req.into_bytes();
+    out.extend_from_slice(body);
+    conn.get_mut().write_all(&out)?;
+    conn.get_mut().flush()?;
+
+    let mut line = String::new();
+    if read_line_bounded(conn, &mut line, MAX_HEADER_LINE)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
+    }
+    let status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::other(format!("bad status line {line:?}")))?;
+    let mut headers = Vec::new();
+    let mut total_header_bytes = line.len();
+    loop {
+        let read = read_line_bounded(conn, &mut line, MAX_HEADER_LINE)?;
+        if read == 0 {
+            break;
+        }
+        total_header_bytes += read;
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "response headers too large"));
+        }
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many response headers"));
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let find = |name: &str| headers.iter().find(|(k, _): &&(String, String)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    let close = find("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
+    let mut body = Vec::new();
+    let reusable;
+    // A HEAD response, or 204/304, has no body whatever its headers say.
+    if method == "HEAD" || status == 204 || status == 304 {
+        return Ok((Response { status, headers, body }, !close));
+    }
+    if find("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        loop {
+            if read_line_bounded(conn, &mut line, MAX_HEADER_LINE)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk header"));
+            }
+            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16).map_err(io::Error::other)?;
+            if size == 0 {
+                // Trailer fields, if any, end with an empty line.
+                for _ in 0..MAX_HEADERS {
+                    if read_line_bounded(conn, &mut line, MAX_HEADER_LINE)? == 0 || line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            if size > max_body.saturating_sub(body.len()) {
+                return Err(io::Error::other("response is too large"));
+            }
+            let at = body.len();
+            body.resize(at + size, 0);
+            conn.read_exact(&mut body[at..])?;
+            read_line_bounded(conn, &mut line, 128)?;
+        }
+        reusable = !close;
+    } else if let Some(raw_len) = find("content-length") {
+        let n = raw_len
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid content-length"))?;
+        if n > max_body {
+            return Err(io::Error::other(format!("response of {n} bytes is too large")));
+        }
+        body.resize(n, 0);
+        conn.read_exact(&mut body)?;
+        reusable = !close;
+    } else {
+        // Until the server closes the connection; TLS close_notify may be missing.
+        match conn.take(max_body as u64 + 1).read_to_end(&mut body) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !body.is_empty() => {}
+            Err(e) => return Err(e),
+        }
+        if body.len() > max_body {
+            return Err(io::Error::other("response is too large"));
+        }
+        reusable = false;
+    }
+    if !body.is_empty() && find("content-encoding").as_deref().is_some_and(is_gzip_encoding) {
+        body = gunzip_with_limit(&body, max_body)?;
+    }
+    Ok((Response { status, headers, body }, reusable))
+}
+
+fn is_gzip_encoding(value: &str) -> bool {
+    value.split(',').any(|part| matches!(part.trim().to_ascii_lowercase().as_str(), "gzip" | "x-gzip"))
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc = CRC32_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Decompress an RFC 1952 gzip stream, enforcing `limit` and trailer CRC32/ISIZE.
+pub fn gunzip_with_limit(src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    if src.len() < 18 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip response too short"));
+    }
+    if src[0] != 0x1f || src[1] != 0x8b || src[2] != 0x08 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid gzip header"));
+    }
+    let flags = src[3];
+    if flags & 0xe0 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported gzip flags"));
+    }
+    let mut pos = 10usize;
+    let end = src.len() - 8;
+    if flags & 0x04 != 0 {
+        if pos + 2 > end {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated gzip extra field"));
+        }
+        let xlen = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
+        pos += 2;
+        if pos + xlen > end {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated gzip extra data"));
+        }
+        pos += xlen;
+    }
+    if flags & 0x08 != 0 {
+        let nul = src[pos..end]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated gzip filename"))?;
+        pos += nul + 1;
+    }
+    if flags & 0x10 != 0 {
+        let nul = src[pos..end]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated gzip comment"))?;
+        pos += nul + 1;
+    }
+    if flags & 0x02 != 0 {
+        if pos + 2 > end {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated gzip header crc"));
+        }
+        let expected_hcrc = u16::from_le_bytes([src[pos], src[pos + 1]]);
+        if (crc32(&src[..pos]) as u16) != expected_hcrc {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip header crc mismatch"));
+        }
+        pos += 2;
+    }
+    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&src[pos..end], limit).map_err(|e| {
+        let msg = if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+            format!("gzip response exceeds {limit} byte limit")
+        } else {
+            format!("gzip inflate failed: {:?}", e.status)
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    })?;
+    let expected_crc = u32::from_le_bytes([src[end], src[end + 1], src[end + 2], src[end + 3]]);
+    let expected_isize = u32::from_le_bytes([src[end + 4], src[end + 5], src[end + 6], src[end + 7]]);
+    if crc32(&out) != expected_crc {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip crc32 mismatch"));
+    }
+    if (out.len() as u32) != expected_isize {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip isize mismatch"));
+    }
+    Ok(out)
+}
+
+/// Decompress a zlib-wrapped DEFLATE stream (RFC 1950, e.g. PNG IDAT) enforcing `limit`.
+pub fn inflate_zlib_with_limit(src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(src, limit).map_err(|e| {
+        let msg = if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+            format!("zlib payload exceeds {limit} byte limit")
+        } else {
+            format!("zlib inflate failed: {:?}", e.status)
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    })
+}
+
+#[cfg(test)]
+fn gunzip(src: &[u8]) -> io::Result<Vec<u8>> {
+    gunzip_with_limit(src, MAX_BODY)
+}
+
+fn request_head(method: &str, host: &str, path: &str, headers: &[(&str, &str)], body_len: usize) -> String {
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        req.push_str("User-Agent: VioletOS\r\n");
+    }
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+        req.push_str("Accept: */*\r\n");
+    }
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding")) {
+        req.push_str("Accept-Encoding: gzip\r\n");
+    }
+    if body_len > 0 || !matches!(method, "GET" | "HEAD" | "DELETE") {
+        req.push_str(&format!("Content-Length: {body_len}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_carries_its_length() {
+        let h = request_head("POST", "x.apps.chariots.sh", "/posts", &[("Content-Type", "application/json")], 11);
+        assert!(h.starts_with("POST /posts HTTP/1.1\r\nHost: x.apps.chariots.sh\r\n"));
+        assert!(h.contains("Content-Length: 11\r\nContent-Type: application/json\r\n\r\n"));
+    }
+
+    #[test]
+    fn get_has_no_length() {
+        assert!(!request_head("GET", "h", "/", &[], 0).contains("Content-Length"));
+        assert!(request_head("POST", "h", "/", &[], 0).contains("Content-Length: 0"));
+    }
+
+    #[test]
+    fn request_head_adds_accept_encoding_gzip_unless_overridden() {
+        let default_req = request_head("GET", "en.m.wikipedia.org", "/", &[], 0);
+        assert!(default_req.contains("Accept-Encoding: gzip\r\n"));
+
+        let custom_req = request_head("GET", "en.m.wikipedia.org", "/", &[("accept-encoding", "identity")], 0);
+        assert!(!custom_req.contains("Accept-Encoding: gzip"));
+        assert!(custom_req.contains("accept-encoding: identity\r\n"));
+    }
+
+    fn make_gzip(payload: &[u8], extra: Option<&[u8]>, name: Option<&[u8]>, comment: Option<&[u8]>, hcrc: bool) -> Vec<u8> {
+        let mut flags = 0u8;
+        if extra.is_some() {
+            flags |= 0x04;
+        }
+        if name.is_some() {
+            flags |= 0x08;
+        }
+        if comment.is_some() {
+            flags |= 0x10;
+        }
+        if hcrc {
+            flags |= 0x02;
+        }
+        let mut out = vec![0x1f, 0x8b, 0x08, flags, 0, 0, 0, 0, 0, 0xff];
+        if let Some(ex) = extra {
+            out.extend_from_slice(&(ex.len() as u16).to_le_bytes());
+            out.extend_from_slice(ex);
+        }
+        if let Some(n) = name {
+            out.extend_from_slice(n);
+            out.push(0);
+        }
+        if let Some(c) = comment {
+            out.extend_from_slice(c);
+            out.push(0);
+        }
+        if hcrc {
+            let hc = crc32(&out) as u16;
+            out.extend_from_slice(&hc.to_le_bytes());
+        }
+        out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(payload, 6));
+        out.extend_from_slice(&crc32(payload).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn gunzip_decodes_minimal_and_optional_header_fields() {
+        let sample = b"<!doctype html><html><body>Ladybird on VioletOS!</body></html>".repeat(12);
+        let minimal = make_gzip(&sample, None, None, None, false);
+        assert_eq!(gunzip(&minimal).unwrap(), sample);
+
+        let full = make_gzip(&sample, Some(b"EX"), Some(b"page.html"), Some(b"ok"), true);
+        assert_eq!(gunzip(&full).unwrap(), sample);
+
+        let empty = make_gzip(&[], None, None, None, false);
+        assert_eq!(gunzip(&empty).unwrap(), b"");
+    }
+
+    #[test]
+    fn gunzip_rejects_corrupt_streams() {
+        assert!(gunzip(b"not gzip").is_err());
+        let mut bad_magic = make_gzip(b"hello", None, None, None, false);
+        bad_magic[0] = 0x00;
+        assert!(gunzip(&bad_magic).is_err());
+
+        let mut bad_crc = make_gzip(b"hello", None, None, None, false);
+        let len = bad_crc.len();
+        bad_crc[len - 8] ^= 0xff;
+        assert!(gunzip(&bad_crc).is_err());
+
+        let mut bad_isize = make_gzip(b"hello", None, None, None, false);
+        let len = bad_isize.len();
+        bad_isize[len - 1] ^= 0x01;
+        assert!(gunzip(&bad_isize).is_err());
+    }
+
+    #[test]
+    fn gunzip_and_zlib_enforce_output_limit() {
+        let bomb = vec![0u8; 64 * 1024];
+        let gz = make_gzip(&bomb, None, None, None, false);
+        assert!(gz.len() < 1024);
+        let gz_err = gunzip_with_limit(&gz, 4096).unwrap_err();
+        assert!(gz_err.to_string().len() < 128, "error string must stay short, got {} bytes", gz_err.to_string().len());
+        assert!(gz_err.to_string().contains("exceeds 4096 byte limit"));
+        assert_eq!(gunzip_with_limit(&gz, 64 * 1024).unwrap().len(), 64 * 1024);
+
+        let zl = miniz_oxide::deflate::compress_to_vec_zlib(&bomb, 6);
+        let zl_err = inflate_zlib_with_limit(&zl, 4096).unwrap_err();
+        assert!(zl_err.to_string().len() < 128, "error string must stay short, got {} bytes", zl_err.to_string().len());
+        assert!(zl_err.to_string().contains("exceeds 4096 byte limit"));
+        assert_eq!(inflate_zlib_with_limit(&zl, 64 * 1024).unwrap().len(), 64 * 1024);
+    }
+
+    #[test]
+    fn request_head_does_not_duplicate_caller_ua_or_accept() {
+        let req = request_head(
+            "GET",
+            "example.com",
+            "/",
+            &[("User-Agent", "Ladybird"), ("Accept", "text/html")],
+            0,
+        );
+        assert_eq!(req.matches("User-Agent:").count(), 1);
+        assert_eq!(req.matches("Accept:").count(), 1);
+        assert!(req.contains("User-Agent: Ladybird\r\n"));
+        assert!(req.contains("Accept: text/html\r\n"));
+        assert!(req.contains("Accept-Encoding: gzip\r\n"));
+    }
+
+    #[test]
+    fn chunked_reader_decodes_multi_chunk_body() {
+        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let mut r = ChunkedReader { inner: std::io::Cursor::new(&raw[..]), remaining: 0, done: false };
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello world");
+    }
+}
