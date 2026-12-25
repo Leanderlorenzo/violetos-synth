@@ -46,3 +46,6 @@ host-test
 
 /ink-circuit/ink/review/
 /ink-circuit/ink/data.js
+
+# The copy of VioletOS's app library is kept whole.
+!/app/vendor/**
